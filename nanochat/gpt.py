@@ -49,12 +49,14 @@ def has_ve(layer_idx, n_layer):
     return layer_idx % 2 == (n_layer - 1) % 2
 
 def apply_rotary_emb(x, cos, sin):
-    assert x.ndim == 4  # multihead attention
-    d = x.shape[3] // 2
-    x1, x2 = x[..., :d], x[..., d:] # split up last dim into two halves
-    y1 = x1 * cos + x2 * sin # rotate pairs of dims
-    y2 = x1 * (-sin) + x2 * cos
-    return torch.cat([y1, y2], 3)
+    # TODO(student, Step 3): implement RoPE rotation for a tensor in (B, T, H, D) format.
+    # Guidance:
+    # 1. Assert the tensor has 4 dims and split the last dim into two equal halves.
+    # 2. Apply 2D rotation with cos/sin:
+    #    y1 = x1 * cos + x2 * sin
+    #    y2 = -x1 * sin + x2 * cos
+    # 3. Concatenate y1/y2 back along the last axis and return.
+    raise NotImplementedError("TODO(student, Step 3): implement apply_rotary_emb")
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config, layer_idx):
@@ -74,48 +76,15 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate = nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
-        B, T, C = x.size()
-
-        # Project the input to get queries, keys, and values
-        # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
-
-        # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
-        if ve is not None:
-            ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 2)
-            v = v + gate.unsqueeze(-1) * ve
-
-        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q, k = norm(q), norm(k) # QK norm
-
-        # Flash Attention (FA3 on Hopper+, PyTorch SDPA fallback elsewhere)
-        # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
-        if kv_cache is None:
-            # Training: causal attention with optional sliding window
-            y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
-        else:
-            # Inference: use flash_attn_with_kvcache which handles cache management
-            k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
-            y = flash_attn.flash_attn_with_kvcache(
-                q, k_cache, v_cache,
-                k=k, v=v,
-                cache_seqlens=kv_cache.cache_seqlens,
-                causal=True,
-                window_size=window_size,
-            )
-            # Advance position after last layer processes
-            if self.layer_idx == kv_cache.n_layers - 1:
-                kv_cache.advance(T)
-
-        # Re-assemble the heads and project back to residual stream
-        y = y.contiguous().view(B, T, -1)
-        y = self.c_proj(y)
-        return y
+        # TODO(student, Step 5): implement causal self-attention with optional KV cache.
+        # Guidance:
+        # 1. Project x into q/k/v and reshape to (B, T, num_heads, head_dim).
+        # 2. If value embeddings are present, apply the gate and mix them into v.
+        # 3. Apply rotary embeddings to q and k, then apply QK norm.
+        # 4. Training path: call flash_attn_func with causal=True and window_size.
+        # 5. Inference path: call flash_attn_with_kvcache and advance cache on the last layer.
+        # 6. Merge heads back to (B, T, C), run c_proj, and return.
+        raise NotImplementedError("TODO(student, Step 5): implement CausalSelfAttention.forward")
 
 
 class MLP(nn.Module):
@@ -268,23 +237,13 @@ class GPT(nn.Module):
         Pattern string is tiled across layers. Final layer always gets L (full context).
         Characters: L=long (full context), S=short (half context)
         """
-        pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
-        # Map characters to window sizes
-        long_window = config.sequence_len
-        short_window = long_window // 2
-        char_to_window = {
-            "L": (long_window, 0),
-            "S": (short_window, 0),
-        }
-        # Tile pattern across layers
-        window_sizes = []
-        for layer_idx in range(config.n_layer):
-            char = pattern[layer_idx % len(pattern)]
-            window_sizes.append(char_to_window[char])
-        # Final layer always gets full context
-        window_sizes[-1] = (long_window, 0)
-        return window_sizes
+        # TODO(student, Step 4): convert the pattern string into per-layer attention windows.
+        # Guidance:
+        # 1. Normalize to uppercase and validate only "S" or "L" chars are used.
+        # 2. Map "L" to full context and "S" to half context: (left_window, 0).
+        # 3. Tile the pattern over all layers.
+        # 4. Override the final layer to always use full context.
+        raise NotImplementedError("TODO(student, Step 4): implement _compute_window_sizes")
 
     def get_device(self):
         return self.transformer.wte.weight.device
@@ -430,25 +389,12 @@ class GPT(nn.Module):
         - batch size is 1
         - ids and the yielded tokens are simple Python lists and ints
         """
-        assert isinstance(tokens, list)
-        device = self.get_device()
-        rng = None
-        if temperature > 0:
-            rng = torch.Generator(device=device)
-            rng.manual_seed(seed)
-        ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
-        for _ in range(max_tokens):
-            logits = self.forward(ids) # (B, T, vocab_size)
-            logits = logits[:, -1, :] # (B, vocab_size)
-            if top_k is not None and top_k > 0:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-            if temperature > 0:
-                logits = logits / temperature
-                probs = F.softmax(logits, dim=-1)
-                next_ids = torch.multinomial(probs, num_samples=1, generator=rng)
-            else:
-                next_ids = torch.argmax(logits, dim=-1, keepdim=True)
-            ids = torch.cat((ids, next_ids), dim=1)
-            token = next_ids.item()
-            yield token
+        # TODO(student, Step 11): implement autoregressive token generation.
+        # Guidance:
+        # 1. Convert input python token list into a (1, T) tensor on model device.
+        # 2. Loop max_tokens times and run a forward pass each step.
+        # 3. Keep only the last-step logits and optionally apply top-k filtering.
+        # 4. If temperature > 0, sample via softmax + multinomial (seeded generator).
+        #    Otherwise do greedy argmax decoding.
+        # 5. Append the sampled token to the running sequence and yield it.
+        raise NotImplementedError("TODO(student, Step 11): implement GPT.generate")

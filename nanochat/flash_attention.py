@@ -22,20 +22,13 @@ import torch.nn.functional as F
 # =============================================================================
 def _load_flash_attention_3():
     """Try to load Flash Attention 3 (requires Hopper GPU, sm90)."""
-    if not torch.cuda.is_available():
-        return None
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        # FA3 kernels are compiled for Hopper (sm90) only
-        # Ada (sm89), Blackwell (sm100) need SDPA fallback until FA3 is recompiled
-        if major != 9:
-            return None
-        import os
-        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        from kernels import get_kernel
-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
-    except Exception:
-        return None
+    # TODO(student, Step 18): implement hardware-gated FA3 loading.
+    # Guidance:
+    # 1. Return None if CUDA is unavailable.
+    # 2. Inspect GPU capability; allow Hopper (sm90) only.
+    # 3. Try loading the kernel package and return its flash_attn_interface.
+    # 4. On any failure, gracefully return None (fallback to SDPA path).
+    return None
 
 
 _fa3 = _load_flash_attention_3()
@@ -63,35 +56,14 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
     """
-    Tq = q.size(2)
-    Tk = k.size(2)
-    window = window_size[0]
-
-    # Full context, same length
-    if (window < 0 or window >= Tq) and Tq == Tk:
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=enable_gqa)
-
-    # Single token generation
-    if Tq == 1:
-        if window >= 0 and window < Tk:
-            # window is "left" tokens we need to include (window + 1) keys total
-            start = max(0, Tk - (window + 1))
-            k = k[:, :, start:, :]
-            v = v[:, :, start:, :]
-        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
-
-    # Need explicit mask for sliding window/chunk inference
-    device = q.device
-    # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
-    row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
-    col_idx = torch.arange(Tk, device=device).unsqueeze(0)
-    mask = col_idx <= row_idx
-
-    # sliding window (left)
-    if window >= 0 and window < Tk:
-        mask = mask & ((row_idx - col_idx) <= window)
-    
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
+    # TODO(student, Step 15): implement SDPA fallback with causal/sliding-window behavior.
+    # Guidance:
+    # 1. Work in (B, H, T, D) layout and read Tq/Tk plus left window size.
+    # 2. Fast path: full-context causal call when query and key lengths match.
+    # 3. Generation path: for Tq==1, optionally crop keys/values to sliding window.
+    # 4. General path: build explicit boolean attention mask (supports chunk inference).
+    # 5. Apply window constraint mask and call scaled_dot_product_attention.
+    raise NotImplementedError("TODO(student, Step 15): implement _sdpa_attention")
 
 # =============================================================================
 # Public API: Same interface as FA3
@@ -108,16 +80,13 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     Returns:
         Output tensor of shape (B, T, H, D)
     """
-    if _use_fa3():
-        return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
-
-    # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
-    enable_gqa = q.size(1) != k.size(1)
-    y = _sdpa_attention(q, k, v, window_size, enable_gqa)
-    return y.transpose(1, 2)  # back to (B, T, H, D)
+    # TODO(student, Step 16): implement unified attention dispatch for training mode.
+    # Guidance:
+    # 1. If FA3 is selected, forward directly to _fa3.flash_attn_func(...).
+    # 2. Otherwise transpose q/k/v from (B, T, H, D) to (B, H, T, D).
+    # 3. Detect GQA (query heads != key/value heads), call _sdpa_attention.
+    # 4. Transpose output back to (B, T, H, D) and return.
+    raise NotImplementedError("TODO(student, Step 16): implement flash_attn_func")
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
@@ -138,35 +107,14 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     Returns:
         Output tensor of shape (B, T_new, H, D)
     """
-    if _use_fa3():
-        return _fa3.flash_attn_with_kvcache(
-            q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
-            causal=causal, window_size=window_size
-        )
-
-    # SDPA fallback: manually manage KV cache
-    B, T_new, H, D = q.shape
-    pos = cache_seqlens[0].item()  # assume uniform position across batch
-
-    # Insert new k, v into cache (in-place, matching FA3 behavior)
-    if k is not None and v is not None:
-        k_cache[:, pos:pos+T_new, :, :] = k
-        v_cache[:, pos:pos+T_new, :, :] = v
-
-    # Get full cache up to current position + new tokens
-    end_pos = pos + T_new
-    k_full = k_cache[:, :end_pos, :, :]
-    v_full = v_cache[:, :end_pos, :, :]
-
-    # Transpose to SDPA layout: (B, T, H, D) -> (B, H, T, D)
-    q_sdpa = q.transpose(1, 2)
-    k_sdpa = k_full.transpose(1, 2)
-    v_sdpa = v_full.transpose(1, 2)
-
-    enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
-    y_sdpa = _sdpa_attention(q_sdpa, k_sdpa, v_sdpa, window_size, enable_gqa)
-
-    return y_sdpa.transpose(1, 2)  # back to (B, T, H, D)
+    # TODO(student, Step 17): implement KV-cache attention dispatch for inference.
+    # Guidance:
+    # 1. FA3 path: forward directly to _fa3.flash_attn_with_kvcache(...).
+    # 2. SDPA path: read current cache position from cache_seqlens.
+    # 3. Insert new k/v into cache tensors in-place (to match FA3 semantics).
+    # 4. Slice valid cached prefix, transpose into SDPA layout, and run _sdpa_attention.
+    # 5. Transpose back to (B, T_new, H, D) and return.
+    raise NotImplementedError("TODO(student, Step 17): implement flash_attn_with_kvcache")
 
 
 # =============================================================================

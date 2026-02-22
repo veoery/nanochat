@@ -57,40 +57,14 @@ class HuggingFaceTokenizer:
 
     @classmethod
     def train_from_iterator(cls, text_iterator, vocab_size):
-        # train from an iterator of text
-        # Configure the HuggingFace Tokenizer
-        tokenizer = HFTokenizer(BPE(
-            byte_fallback=True, # needed!
-            unk_token=None,
-            fuse_unk=False,
-        ))
-        # Normalizer: None
-        tokenizer.normalizer = None
-        # Pre-tokenizer: GPT-4 style
-        # the regex pattern used by GPT-4 to split text into groups before BPE
-        # NOTE: The pattern was changed from \p{N}{1,3} to \p{N}{1,2} because I suspect it is harmful to
-        # very small models and smaller vocab sizes, because it is a little bit wasteful in the token space.
-        # (but I haven't validated this! TODO)
-        gpt4_split_regex = Regex(SPLIT_PATTERN) # huggingface demands that you wrap it in Regex!!
-        tokenizer.pre_tokenizer = pre_tokenizers.Sequence([
-            pre_tokenizers.Split(pattern=gpt4_split_regex, behavior="isolated", invert=False),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-        ])
-        # Decoder: ByteLevel (it pairs together with the ByteLevel pre-tokenizer)
-        tokenizer.decoder = decoders.ByteLevel()
-        # Post-processor: None
-        tokenizer.post_processor = None
-        # Trainer: BPE
-        trainer = BpeTrainer(
-            vocab_size=vocab_size,
-            show_progress=True,
-            min_frequency=0, # no minimum frequency
-            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-            special_tokens=SPECIAL_TOKENS,
-        )
-        # Kick off the training
-        tokenizer.train_from_iterator(text_iterator, trainer)
-        return cls(tokenizer)
+        # TODO(student, Step 13): train a GPT-style HuggingFace BPE tokenizer from an iterator.
+        # Guidance:
+        # 1. Build HFTokenizer(BPE(...)) with byte_fallback enabled.
+        # 2. Configure pre-tokenization as GPT-style regex split + ByteLevel.
+        # 3. Set ByteLevel decoder and no post-processor.
+        # 4. Create BpeTrainer with vocab_size, byte alphabet, and SPECIAL_TOKENS.
+        # 5. Call train_from_iterator and return cls(tokenizer).
+        raise NotImplementedError("TODO(student, Step 13): implement HuggingFaceTokenizer.train_from_iterator")
 
     def get_vocab_size(self):
         return self.tokenizer.get_vocab_size()
@@ -169,25 +143,14 @@ class RustBPETokenizer:
 
     @classmethod
     def train_from_iterator(cls, text_iterator, vocab_size):
-        # 1) train using rustbpe
-        tokenizer = rustbpe.Tokenizer()
-        # the special tokens are inserted later in __init__, we don't train them here
-        vocab_size_no_special = vocab_size - len(SPECIAL_TOKENS)
-        assert vocab_size_no_special >= 256, f"vocab_size_no_special must be at least 256, got {vocab_size_no_special}"
-        tokenizer.train_from_iterator(text_iterator, vocab_size_no_special, pattern=SPLIT_PATTERN)
-        # 2) construct the associated tiktoken encoding for inference
-        pattern = tokenizer.get_pattern()
-        mergeable_ranks_list = tokenizer.get_mergeable_ranks()
-        mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
-        tokens_offset = len(mergeable_ranks)
-        special_tokens = {name: tokens_offset + i for i, name in enumerate(SPECIAL_TOKENS)}
-        enc = tiktoken.Encoding(
-            name="rustbpe",
-            pat_str=pattern,
-            mergeable_ranks=mergeable_ranks, # dict[bytes, int] (token bytes -> merge priority rank)
-            special_tokens=special_tokens, # dict[str, int] (special token name -> token id)
-        )
-        return cls(enc, "<|bos|>")
+        # TODO(student, Step 14): train tokenizer with rustbpe and build a tiktoken Encoding.
+        # Guidance:
+        # 1. Reserve ids for SPECIAL_TOKENS by training only on vocab_size - len(SPECIAL_TOKENS).
+        # 2. Run rustbpe training with SPLIT_PATTERN.
+        # 3. Convert rustbpe merge ranks into dict[bytes, int] for tiktoken.
+        # 4. Append SPECIAL_TOKENS with consecutive ids after mergeable ranks.
+        # 5. Create tiktoken.Encoding and return cls(enc, "<|bos|>").
+        raise NotImplementedError("TODO(student, Step 14): implement RustBPETokenizer.train_from_iterator")
 
     @classmethod
     def from_directory(cls, tokenizer_dir):
@@ -223,31 +186,13 @@ class RustBPETokenizer:
         return self.bos_token_id
 
     def encode(self, text, prepend=None, append=None, num_threads=8):
-        # text can be either a string or a list of strings
-
-        if prepend is not None:
-            prepend_id = prepend if isinstance(prepend, int) else self.encode_special(prepend)
-        if append is not None:
-            append_id = append if isinstance(append, int) else self.encode_special(append)
-
-        if isinstance(text, str):
-            ids = self.enc.encode_ordinary(text)
-            if prepend is not None:
-                ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
-            if append is not None:
-                ids.append(append_id)
-        elif isinstance(text, list):
-            ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
-            if prepend is not None:
-                for ids_row in ids:
-                    ids_row.insert(0, prepend_id) # TODO: same
-            if append is not None:
-                for ids_row in ids:
-                    ids_row.append(append_id)
-        else:
-            raise ValueError(f"Invalid input type: {type(text)}")
-
-        return ids
+        # TODO(student, Step 2): implement encode for string and batch modes.
+        # Guidance:
+        # 1. Resolve prepend/append into token ids (accept int ids or special-token strings).
+        # 2. If text is str, call encode_ordinary and optionally add prepend/append tokens.
+        # 3. If text is list[str], call encode_ordinary_batch and apply prepend/append per row.
+        # 4. Raise ValueError for unsupported input types.
+        raise NotImplementedError("TODO(student, Step 2): implement RustBPETokenizer.encode")
 
     def __call__(self, *args, **kwargs):
         return self.encode(*args, **kwargs)
@@ -270,84 +215,17 @@ class RustBPETokenizer:
         - ids: list[int] is a list of token ids of this rendered conversation
         - mask: list[int] of same length, mask = 1 for tokens that the Assistant is expected to train on.
         """
-        # ids, masks that we will return and a helper function to help build them up.
-        ids, mask = [], []
-        def add_tokens(token_ids, mask_val):
-            if isinstance(token_ids, int):
-                token_ids = [token_ids]
-            ids.extend(token_ids)
-            mask.extend([mask_val] * len(token_ids))
-
-        # sometimes the first message is a system message...
-        # => just merge it with the second (user) message
-        if conversation["messages"][0]["role"] == "system":
-            # some conversation surgery is necessary here for now...
-            conversation = copy.deepcopy(conversation) # avoid mutating the original
-            messages = conversation["messages"]
-            assert messages[1]["role"] == "user", "System message must be followed by a user message"
-            messages[1]["content"] = messages[0]["content"] + "\n\n" + messages[1]["content"]
-            messages = messages[1:]
-        else:
-            messages = conversation["messages"]
-        assert len(messages) >= 1, f"Conversation has less than 1 message: {messages}"
-
-        # fetch all the special tokens we need
-        bos = self.get_bos_token_id()
-        user_start, user_end = self.encode_special("<|user_start|>"), self.encode_special("<|user_end|>")
-        assistant_start, assistant_end = self.encode_special("<|assistant_start|>"), self.encode_special("<|assistant_end|>")
-        python_start, python_end = self.encode_special("<|python_start|>"), self.encode_special("<|python_end|>")
-        output_start, output_end = self.encode_special("<|output_start|>"), self.encode_special("<|output_end|>")
-
-        # now we can tokenize the conversation
-        add_tokens(bos, 0)
-        for i, message in enumerate(messages):
-
-            # some sanity checking here around assumptions, to prevent footguns
-            must_be_from = "user" if i % 2 == 0 else "assistant"
-            assert message["role"] == must_be_from, f"Message {i} is from {message['role']} but should be from {must_be_from}"
-
-            # content can be either a simple string or a list of parts (e.g. containing tool calls)
-            content = message["content"]
-
-            if message["role"] == "user":
-                assert isinstance(content, str), "User messages are simply expected to be strings"
-                value_ids = self.encode(content)
-                add_tokens(user_start, 0)
-                add_tokens(value_ids, 0)
-                add_tokens(user_end, 0)
-            elif message["role"] == "assistant":
-                add_tokens(assistant_start, 0)
-                if isinstance(content, str):
-                    # simple string => simply add the tokens
-                    value_ids = self.encode(content)
-                    add_tokens(value_ids, 1)
-                elif isinstance(content, list):
-                    for part in content:
-                        value_ids = self.encode(part["text"])
-                        if part["type"] == "text":
-                            # string part => simply add the tokens
-                            add_tokens(value_ids, 1)
-                        elif part["type"] == "python":
-                            # python tool call => add the tokens inside <|python_start|> and <|python_end|>
-                            add_tokens(python_start, 1)
-                            add_tokens(value_ids, 1)
-                            add_tokens(python_end, 1)
-                        elif part["type"] == "python_output":
-                            # python output => add the tokens inside <|output_start|> and <|output_end|>
-                            # none of these tokens are supervised because the tokens come from Python at test time
-                            add_tokens(output_start, 0)
-                            add_tokens(value_ids, 0)
-                            add_tokens(output_end, 0)
-                        else:
-                            raise ValueError(f"Unknown part type: {part['type']}")
-                else:
-                    raise ValueError(f"Unknown content type: {type(content)}")
-                add_tokens(assistant_end, 1)
-
-        # truncate to max_tokens tokens MAX (helps prevent OOMs)
-        ids = ids[:max_tokens]
-        mask = mask[:max_tokens]
-        return ids, mask
+        # TODO(student, Step 12): render chat conversation into token ids + supervision mask.
+        # Guidance:
+        # 1. Build `ids` and `mask` with a helper that appends tokens and mask values together.
+        # 2. If first role is system, merge it into the following user message.
+        # 3. Insert BOS and role boundary tokens (<|user_*|>, <|assistant_*|>, etc.).
+        # 4. For assistant content, set mask=1 on tokens the model should learn to predict.
+        # 5. Handle tool-call parts:
+        #    - "python": supervised inside <|python_start|> ... <|python_end|>
+        #    - "python_output": unsupervised inside <|output_start|> ... <|output_end|>
+        # 6. Truncate both ids and mask to max_tokens and return them.
+        raise NotImplementedError("TODO(student, Step 12): implement RustBPETokenizer.render_conversation")
 
     def visualize_tokenization(self, ids, mask, with_token_id=False):
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
@@ -391,8 +269,12 @@ def get_tokenizer():
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    # return HuggingFaceTokenizer.from_directory(tokenizer_dir)
-    return RustBPETokenizer.from_directory(tokenizer_dir)
+    # TODO(student, Step 1): choose and load the project tokenizer implementation.
+    # Guidance:
+    # 1. Resolve tokenizer_dir from base_dir.
+    # 2. Load either HuggingFaceTokenizer.from_directory(...) or RustBPETokenizer.from_directory(...).
+    # 3. Return the tokenizer object.
+    raise NotImplementedError("TODO(student, Step 1): implement get_tokenizer")
 
 def get_token_bytes(device="cpu"):
     import torch
